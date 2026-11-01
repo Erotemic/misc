@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
-"""Make a four-panel Sleeping Shaq meme from downloaded, uncaptioned images.
+"""Build a four-row, eight-square Sleeping Shaq meme.
 
-Dependencies:
-    python -m pip install Pillow
+Each row consists of a square caption cell and a square reaction cell.
+Reactions are cropped directly from the ORIGINAL two-row Sleeping Shaq meme,
+including its built-in "i sleep" and "real shit?" subtitles. No text is
+redrawn on the faces, and no blurred padding or zoom crop is applied.
+
+The source is cached after the first download:
+    https://imgflip.com/s/meme/Sleeping-Shaq.jpg
+
+Requirements:
+    python -m pip install pillow
 
 Examples:
     python make_shaq_4panel_meme.py
-    python make_shaq_4panel_meme.py --layout grid --output shaq_grid.png
+    python make_shaq_4panel_meme.py --cell-size 600 --output meme.png
     python make_shaq_4panel_meme.py --download-only
-    python make_shaq_4panel_meme.py --refresh --last-reaction 'REAL FUCKING SHIT'
+    python make_shaq_4panel_meme.py --refresh
+    python make_shaq_4panel_meme.py --template-src original-shaq.jpg
 
-Sources:
-    Sleep: original 600x450 photograph archived by Know Your Meme.
-    Awake: bottom-right crop of Imgflip's text-free, three-row template.
-
-Downloaded source files are cached under --assets-dir. No copy/paste of URLs
-or manual image cropping is required.
+If the remote URL fails, save the Imgflip image locally and supply its path
+with --template-src. Both reaction crops are extracted automatically.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -28,8 +34,13 @@ from urllib.request import Request, urlopen
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-SLEEP_URL = "https://i.kym-cdn.com/photos/images/original/001/225/928/a11.jpg"
-AWAKE_TEMPLATE_URL = "https://i.imgflip.com/1y12di.jpg"
+SOURCE_URL = "https://imgflip.com/s/meme/Sleeping-Shaq.jpg"
+REFERENCE_WIDTH = 640
+REFERENCE_HEIGHT = 631
+# These coordinates refer to the original two-panel image, not the alternate
+# three-row blank template. The right column contains both labeled reactions.
+PHOTO_LEFT = 317
+AWAKE_START = 339
 
 DEFAULT_CAPTIONS = (
     "Erdős unit distance conjecture disproved",
@@ -37,72 +48,91 @@ DEFAULT_CAPTIONS = (
     "Exponential Time Hypothesis is false",
     "The 17-square packing was optimal all along",
 )
-DEFAULT_REACTIONS = ("i sleep", "i sleep", "i sleep", "REAL SHIT")
-
 RESAMPLE = Image.Resampling.LANCZOS
 
 
-def load_image(src: str, *, assets_dir: Path, refresh: bool) -> Image.Image:
-    """Read a local image or download/cache an image URL."""
-    parsed = urlparse(src)
+def get_image(source: str, *, cache_dir: Path, refresh: bool = False) -> Image.Image:
+    """Open a local image or download/cache a verified image from HTTPS.
+
+    The cached filename is derived from the URL so --refresh can safely
+    replace it. Images are loaded into memory before the file is closed.
+    """
+    parsed = urlparse(source)
     if parsed.scheme in ("http", "https"):
         if parsed.scheme != "https":
-            raise ValueError("Use HTTPS image URLs")
-        fingerprint = hashlib.sha256(src.encode()).hexdigest()[:12]
-        extension = Path(parsed.path).suffix.lower()
-        if extension not in (".jpg", ".jpeg", ".png", ".webp"):
-            extension = ".img"
-        path = assets_dir / f"source_{fingerprint}{extension}"
-        if refresh or not path.is_file():
+            raise ValueError("Remote image sources must use HTTPS")
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
+        suffix = Path(parsed.path).suffix.lower()
+        if suffix not in (".jpg", ".jpeg", ".png", ".webp"):
+            suffix = ".img"
+        path = cache_dir / f"template_{digest}{suffix}"
+        if refresh or not path.exists():
             request = Request(
-                src,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (compatible; ShaqMemeMaker/1.0)",
-                    "Accept": "image/avif,image/webp,image/png,image/jpeg,*/*",
-                },
+                source,
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "image/jpeg,image/png,*/*"},
             )
-            with urlopen(request, timeout=30) as response:
-                data = response.read()
-            # Detect HTML / error responses masquerading as images.
-            with Image.open(io.BytesIO(data)) as candidate:
-                candidate.verify()
-            assets_dir.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_name(path.name + ".tmp")
-            temporary.write_bytes(data)
-            temporary.replace(path)
-            print(f"Downloaded {src} -> {path}")
+            try:
+                with urlopen(request, timeout=30) as response:
+                    content = response.read()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Cannot download {source}. Save the original Imgflip "
+                    "template locally and pass --template-src /path/to/image.jpg"
+                ) from exc
+            with Image.open(io.BytesIO(content)) as im:
+                im.verify()
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_bytes(content)
+            tmp.replace(path)
+            print(f"Downloaded template: {path}")
         else:
-            print(f"Using cached image: {path}")
+            print(f"Using cached template: {path}")
     else:
-        path = Path(src).expanduser()
+        path = Path(source).expanduser()
         if not path.is_file():
-            raise FileNotFoundError(f"Image not found: {path}")
-
-    with Image.open(path) as source:
-        result = ImageOps.exif_transpose(source).convert("RGB")
+            raise FileNotFoundError(f"Template not found: {path}")
+    with Image.open(path) as im:
+        result = ImageOps.exif_transpose(im).convert("RGB")
         result.load()
     return result
 
 
-def crop_awake_from_template(template: Image.Image) -> Image.Image:
-    """Extract text-free awake Shaq from the 500x499 Imgflip 3-row template.
+def split_original_template(template: Image.Image) -> tuple[Image.Image, Image.Image]:
+    """Extract the two reactions from the original Imgflip meme.
 
-    Source layout: left half is blank; the right half has three vertical rows.
-    The awake image occupies x=250..500, y=327..499 in the original image.
-    Work in relative coordinates to tolerate proportional rescaling.
+    Preserve the embedded serif subtitles, surrounding face, and pillow.
+    The regions are approximately square; any difference in aspect ratio is
+    handled at final resize, without cropping a single additional pixel.
+
+    The split is expressed as a ratio to accommodate resized copies of the
+    standard 640x631 template (including the user's 524x500 reference).
+
+    >>> im = Image.new("RGB", (640, 631), "white")
+    >>> im.paste("red", (317, 0, 640, 339))
+    >>> im.paste("blue", (317, 339, 640, 631))
+    >>> sleep, awake = split_original_template(im)
+    >>> sleep.size, awake.size
+    ((323, 339), (323, 292))
+    >>> sleep.getpixel((1, 1)), awake.getpixel((1, 1))
+    ((255, 0, 0), (0, 0, 255))
     """
     w, h = template.size
-    if w < 300 or h < 300 or not 0.9 < w / h < 1.1:
+    if min(w, h) < 350 or not 0.85 <= (w / h) <= 1.15:
         raise ValueError(
-            f"Expected approximately square Imgflip three-row template, got {w}x{h}. "
-            "Use --awake-crop none if --awake-src is already a standalone image."
+            f"Expected the original, roughly square two-row template, got {w}x{h}. "
+            "Use https://imgflip.com/s/meme/Sleeping-Shaq.jpg"
         )
-    box = (round(w * 0.5), round(h * 327 / 499), w, h)
-    return template.crop(box)
+    x0 = round(w * PHOTO_LEFT / REFERENCE_WIDTH)
+    split_y = round(h * AWAKE_START / REFERENCE_HEIGHT)
+    return (
+        template.crop((x0, 0, w, split_y)),
+        template.crop((x0, split_y, w, h)),
+    )
 
 
-def load_font(size: int) -> ImageFont.ImageFont:
-    for path in (
+def caption_font(size: int) -> ImageFont.ImageFont:
+    for candidate in (
         "DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
@@ -110,176 +140,150 @@ def load_font(size: int) -> ImageFont.ImageFont:
         "C:/Windows/Fonts/arialbd.ttf",
     ):
         try:
-            return ImageFont.truetype(path, size)
+            return ImageFont.truetype(candidate, size)
         except OSError:
             continue
-    raise RuntimeError("No suitable TrueType font found; install DejaVu Sans")
+    raise RuntimeError("Need a TrueType bold font (e.g. DejaVu Sans)")
 
 
-def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_w: int) -> str:
-    """Wrap by actual font metrics, preserving explicit line breaks."""
+def wrap_by_width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, width: int) -> str:
+    """Wrap text using the actual glyph widths, preserving newlines."""
     paragraphs = []
     for paragraph in text.split("\n"):
-        line = ""
+        words = paragraph.split()
+        if not words:
+            paragraphs.append("")
+            continue
         lines = []
-        for word in paragraph.split():
-            candidate = f"{line} {word}" if line else word
-            if draw.textbbox((0, 0), candidate, font=font)[2] <= max_w or not line:
-                line = candidate
+        current = words[0]
+        for word in words[1:]:
+            trial = current + " " + word
+            bbox = draw.textbbox((0, 0), trial, font=font)
+            if bbox[2] - bbox[0] <= width:
+                current = trial
             else:
-                lines.append(line)
-                line = word
-        lines.append(line)
+                lines.append(current)
+                current = word
+        lines.append(current)
         paragraphs.append("\n".join(lines))
     return "\n".join(paragraphs)
 
 
-def fit_multiline(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    max_w: int,
-    max_h: int,
-    max_font: int,
-    min_font: int = 12,
-) -> tuple[str, ImageFont.ImageFont, tuple[int, int, int, int], int]:
-    """Shrink font until the wrapped caption fits both bounds."""
-    for size in range(max_font, min_font - 1, -1):
-        font = load_font(size)
-        lines = wrap_text(draw, text, font, max_w)
-        spacing = max(2, round(size * 0.16))
-        bbox = draw.multiline_textbbox((0, 0), lines, font=font, spacing=spacing, align="center")
-        if bbox[2] - bbox[0] <= max_w and bbox[3] - bbox[1] <= max_h:
-            return lines, font, bbox, spacing
-    raise ValueError(f"Caption is too long for the chosen panel size: {text!r}")
-
-
-def draw_centered_text(
-    draw: ImageDraw.ImageDraw,
-    box: tuple[int, int, int, int],
-    text: str,
-    *,
-    max_font: int,
-    fill: str = "black",
-    stroke_width: int = 0,
-    stroke_fill: str = "black",
-) -> None:
-    x0, y0, x1, y1 = box
-    max_w, max_h = x1 - x0, y1 - y0
-    lines, font, bbox, spacing = fit_multiline(draw, text, max_w, max_h, max_font)
-    x = x0 + (max_w - (bbox[2] - bbox[0])) / 2 - bbox[0]
-    y = y0 + (max_h - (bbox[3] - bbox[1])) / 2 - bbox[1]
-    draw.multiline_text(
-        (round(x), round(y)),
-        lines,
-        font=font,
-        spacing=spacing,
-        align="center",
-        fill=fill,
-        stroke_width=stroke_width,
-        stroke_fill=stroke_fill,
-    )
-
-
-def render_panel(
-    photo: Image.Image,
-    caption: str,
-    reaction: str,
-    *,
-    width: int,
-    height: int,
-) -> Image.Image:
-    """Render one classic Shaq row: left caption, right reaction photo."""
-    if width < 440 or height < 140:
-        raise ValueError("Panels must be at least 440x140 pixels")
-    panel = Image.new("RGB", (width, height), "white")
-    photo_width = round(width * 0.43)
-    left_width = width - photo_width
-    picture = ImageOps.fit(photo, (photo_width, height), method=RESAMPLE)
-    panel.paste(picture, (left_width, 0))
-    draw = ImageDraw.Draw(panel)
-    draw_centered_text(
-        draw,
-        (round(width * 0.035), round(height * 0.07), left_width - round(width * 0.035), round(height * 0.93)),
-        caption,
-        max_font=round(height * 0.17),
-    )
-    if reaction:
-        # Subtitle at the bottom of the photo. White letters with black outline.
-        draw_centered_text(
-            draw,
-            (left_width + 8, round(height * 0.79), width - 8, height - 5),
-            reaction,
-            max_font=round(height * 0.17),
-            fill="white",
-            stroke_width=max(1, round(height * 0.009)),
-            stroke_fill="black",
+def make_caption_cell(text: str, cell_size: int) -> Image.Image:
+    canvas = Image.new("RGB", (cell_size, cell_size), "white")
+    draw = ImageDraw.Draw(canvas)
+    margin = max(8, round(cell_size * 0.07))
+    max_w = max_h = cell_size - margin * 2
+    for pt in range(round(cell_size * 0.126), 12, -1):
+        font = caption_font(pt)
+        lines = wrap_by_width(draw, text, font, max_w)
+        spacing = max(2, round(pt * 0.12))
+        bbox = draw.multiline_textbbox(
+            (0, 0), lines, font=font, spacing=spacing, align="center",
         )
-    return panel
-
-
-def assemble(panels: list[Image.Image], layout: str, gutter: int = 3) -> Image.Image:
-    if len(panels) != 4:
-        raise ValueError("Expected exactly four panels")
-    if layout == "stack":
-        cols, rows = 1, 4
-    elif layout == "grid":
-        cols, rows = 2, 2
-    elif layout == "row":
-        cols, rows = 4, 1
+        width = bbox[2] - bbox[0]
+        height = bbox[3] - bbox[1]
+        if width <= max_w and height <= max_h:
+            break
     else:
-        raise ValueError(f"Unknown layout: {layout}")
-    w, h = panels[0].size
-    output = Image.new("RGB", (cols * w + (cols - 1) * gutter, rows * h + (rows - 1) * gutter), "black")
-    for i, panel in enumerate(panels):
-        r, c = divmod(i, cols)
-        output.paste(panel, (c * (w + gutter), r * (h + gutter)))
+        raise ValueError(f"Caption cannot fit into {cell_size}px square: {text!r}")
+    x = (cell_size - width) / 2 - bbox[0]
+    y = (cell_size - height) / 2 - bbox[1]
+    draw.multiline_text(
+        (round(x), round(y)), lines, font=font, spacing=spacing,
+        fill="black", align="center",
+    )
+    return canvas
+
+
+def make_reaction_cell(cropped: Image.Image, cell_size: int) -> Image.Image:
+    """Use the whole labeled source crop, with no blur, extra crop or text.
+
+    The source frames are near-square, but not identically proportioned; a
+    small nonuniform resize fills an exact square and retains every pixel.
+    """
+    return cropped.resize((cell_size, cell_size), RESAMPLE)
+
+
+def build_meme(
+    sleep: Image.Image,
+    awake: Image.Image,
+    captions: tuple[str, str, str, str],
+    *,
+    cell_size: int = 512,
+    separator: int = 3,
+) -> Image.Image:
+    """Assemble four [square caption | square labeled reaction] rows.
+
+    >>> im = Image.new("RGB", (40, 40), "navy")
+    >>> meme = build_meme(im, im, ("a", "b", "c", "d"), cell_size=128)
+    >>> meme.size
+    (256, 521)
+    """
+    if cell_size < 128:
+        raise ValueError("--cell-size must be >= 128")
+    if separator < 0:
+        raise ValueError("--separator must be >= 0")
+    if len(captions) != 4:
+        raise ValueError("Expected four captions")
+    output = Image.new("RGB", (2 * cell_size, 4 * cell_size + 3 * separator), "black")
+    sleep_square = make_reaction_cell(sleep, cell_size)
+    awake_square = make_reaction_cell(awake, cell_size)
+    for index, (caption, reaction) in enumerate(zip(captions, (sleep_square,) * 3 + (awake_square,))):
+        y = index * (cell_size + separator)
+        output.paste(make_caption_cell(caption, cell_size), (0, y))
+        output.paste(reaction, (cell_size, y))
     return output
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--sleep-src", default=SLEEP_URL, help="Sleeping photo URL or local path")
-    parser.add_argument("--awake-src", default=AWAKE_TEMPLATE_URL, help="Awake template URL or local path")
-    parser.add_argument(
-        "--awake-crop", choices=("template", "none"), default="template",
-        help="Extract bottom-right photo from the three-row template, or use full image",
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--assets-dir", type=Path, default=Path("shaq_assets"), help="Download cache and extracted frames")
-    parser.add_argument("--refresh", action="store_true", help="Re-download sources even when already cached")
-    parser.add_argument("--download-only", action="store_true", help="Only download and extract images")
-    parser.add_argument("--captions", nargs=4, default=DEFAULT_CAPTIONS, metavar="TEXT", help="Four panel captions")
-    parser.add_argument("--reactions", nargs=4, default=None, metavar="TEXT", help="Four reaction labels")
-    parser.add_argument("--last-reaction", default="REAL SHIT", help="Reaction label on final panel")
-    parser.add_argument("--no-reactions", action="store_true", help="Do not overlay reaction labels")
-    parser.add_argument("--layout", choices=("stack", "grid", "row"), default="stack")
-    parser.add_argument("--panel-width", type=int, default=1100)
-    parser.add_argument("--panel-height", type=int, default=270)
+    parser.add_argument("--template-src", default=SOURCE_URL,
+                        help="Original two-panel Imgflip template URL or local path")
+    parser.add_argument("--sleep-src", default=None,
+                        help="Optional already-cropped sleeping image override (with embedded subtitle)")
+    parser.add_argument("--awake-src", default=None,
+                        help="Optional already-cropped awake image override (with embedded subtitle)")
+    parser.add_argument("--assets-dir", type=Path, default=Path("shaq_assets"),
+                        help="Source download cache and extracted reaction crops")
+    parser.add_argument("--refresh", action="store_true", help="Force re-download the source")
+    parser.add_argument("--download-only", action="store_true", help="Extract crops and exit")
+    parser.add_argument("--captions", nargs=4, default=DEFAULT_CAPTIONS, metavar="TEXT")
+    parser.add_argument("--cell-size", type=int, default=512, help="Side length of each square cell")
+    parser.add_argument("--separator", type=int, default=3, help="Black row separator in pixels")
     parser.add_argument("--output", type=Path, default=Path("shaq_17_squares.png"))
     args = parser.parse_args()
 
     args.assets_dir.mkdir(parents=True, exist_ok=True)
-    sleep = load_image(args.sleep_src, assets_dir=args.assets_dir, refresh=args.refresh)
-    awake_source = load_image(args.awake_src, assets_dir=args.assets_dir, refresh=args.refresh)
-    awake = crop_awake_from_template(awake_source) if args.awake_crop == "template" else awake_source
-    sleep.save(args.assets_dir / "sleep_raw.png")
-    awake.save(args.assets_dir / "awake_cropped.png")
-    print(f"Extracted assets: {args.assets_dir / 'sleep_raw.png'}, {args.assets_dir / 'awake_cropped.png'}")
+    if args.sleep_src is None or args.awake_src is None:
+        template = get_image(args.template_src, cache_dir=args.assets_dir, refresh=args.refresh)
+        template_sleep, template_awake = split_original_template(template)
+    sleep = (
+        template_sleep if args.sleep_src is None
+        else get_image(args.sleep_src, cache_dir=args.assets_dir, refresh=args.refresh)
+    )
+    awake = (
+        template_awake if args.awake_src is None
+        else get_image(args.awake_src, cache_dir=args.assets_dir, refresh=args.refresh)
+    )
 
+    sleep_path = args.assets_dir / "sleep_embedded_label.png"
+    awake_path = args.assets_dir / "awake_embedded_label.png"
+    sleep.save(sleep_path)
+    awake.save(awake_path)
+    print(f"Extracted {sleep_path} ({sleep.width}x{sleep.height})")
+    print(f"Extracted {awake_path} ({awake.width}x{awake.height})")
     if args.download_only:
         return
 
-    reactions = args.reactions or ("i sleep", "i sleep", "i sleep", args.last_reaction)
-    if args.no_reactions:
-        reactions = ("", "", "", "")
-    frames = [sleep, sleep, sleep, awake]
-    panels = [
-        render_panel(photo, caption, reaction, width=args.panel_width, height=args.panel_height)
-        for photo, caption, reaction in zip(frames, args.captions, reactions)
-    ]
-    result = assemble(panels, layout=args.layout)
+    meme = build_meme(
+        sleep, awake, tuple(args.captions), cell_size=args.cell_size, separator=args.separator,
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    result.save(args.output)
-    print(f"Created {args.output} ({result.width}x{result.height})")
+    meme.save(args.output)
+    print(f"Created {args.output} ({meme.width}x{meme.height})")
 
 
 if __name__ == "__main__":
