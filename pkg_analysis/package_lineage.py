@@ -68,6 +68,9 @@ line_profiler
 
 networkx_algo_common_subtree
 
+aivm
+kwconf
+
 """.strip().split(chr(10)) if p.strip()]
 
 node_attributes = {
